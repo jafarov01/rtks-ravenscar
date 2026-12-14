@@ -1,0 +1,15 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.env*
+*.zip
+*.pdf
+code/results/
+code/ada-baseline/obj*/
+code/cpp-port/build/
+references/baseline.diff
+technical-report/*
+!technical-report/main.tex
+!technical-report/references.bib
+!technical-report/Makefile

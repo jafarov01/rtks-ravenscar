@@ -1,0 +1,432 @@
+\documentclass[sigconf,nonacm]{acmart}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{tabularx}
+\usepackage{ragged2e}
+\newcolumntype{Y}{>{\RaggedRight\arraybackslash}X}
+\settopmatter{printacmref=false}
+\setcopyright{none}
+\newcommand{\lec}[2]{[#1, s.\,#2]}
+\newcommand{\pending}[1]{\par\noindent{\color{brown}\textit{Pending. #1}}\par}
+\newcommand{\Ada}{Ada}
+\setlength{\emergencystretch}{1.25em}
+\begin{document}
+\title[From Ravenscar Ada to C++]{From Ravenscar Ada to C++\texorpdfstring{\\}{: }Fixed-priority scheduling with two release patterns}
+\author{Makhlug Jafarov}
+\affiliation{\institution{University of Padova}\department{Department of Mathematics}\city{Padua}\country{Italy}}
+\begin{abstract}
+A producer runs once a second. Near the end of one particular job it wakes two lower-priority tasks. Whether both finish on time depends on how soon the producer runs again. This report examines that dependency in the Lecture 12 Ravenscar application and a C++17 port on Linux. The course source releases the on-call producer every fifth job. A three-job pattern is consistent with the published transactions of Hu and Gobbo, although their execution counts alone cannot establish the rule. In a constant-cost schedule at their highest offset-based load, the log reader takes 1.493\,s to respond at a collision under the first pattern and 0.498\,s under the second. Its deadline is 1\,s. These are predictions. Both implementations passed functional checks in a Linux virtual machine, but neither met the calibration criterion. The predicted deadline outcomes await tests on a dedicated processor.
+\end{abstract}
+\keywords{Ravenscar, fixed-priority scheduling, response time, priority ceilings, POSIX}
+\maketitle
+% Keep the spacing around equations and floats natural in short columns.
+\raggedbottom
+\noindent\textbf{Working draft · RTKS · Type 2, Choice 1}\\
+\textit{Development evidence and analytical predictions only.}
+
+\section{Problem statement}
+The first sign of an incorrect port can be a program that appears to work. In a Linux control run with the original log ceiling, the periodic producer kept completing jobs after the external-event server had stopped. A trace of the producer alone would have suggested that the system was healthy. The failure became visible only when an external event caused the server to write a shared log.
+
+Two questions follow from that observation. What must a C++ implementation preserve for the same scheduling argument to apply? Once that behaviour is established, can the port reproduce the fixed-priority results of Hu and Gobbo~\cite{hugobbo2020}? The second question requires specifying when the producer releases work. Equal priorities, deadlines and execution times are insufficient if the order of releases differs.
+
+The investigation starts with a comparison of the task models. A ceiling violation provides a control for the implementation, and a change to one release counter provides a control for the analysis. Throughout the report, bracketed lecture references use the numbers printed on the RTKS slides.
+
+
+\subsection{The original investigation}
+Hu and Gobbo used MAST~\cite{mast2001} to analyse an application drawn from the Ravenscar Guide~\cite{ravenscarguide2003}. Their target was an STM32F429I-Discovery board. They modelled both independent and precedence-constrained tasks, increased the computational load and compared schedules with measurements. Their report covers fixed priorities and earliest-deadline-first scheduling. Only the fixed-priority results enter this comparison.
+
+\begin{table}[ht]
+\caption{Reference task model from Hu and Gobbo, Table 1. Time is in ms. For sporadic tasks the first time column is the modelled minimum inter-arrival time. Higher numbers denote higher priorities.}
+\label{tab:tasks}
+\centering\footnotesize
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Task & Period or minimum & Deadline & Priority\\
+\midrule
+Regular producer (RP)&1000&500&7\\
+On-call producer (OCP)&3000&800&5\\
+Activation log reader (ALR)&3000&1000&3\\
+External-event server (EES)&5000&100&11\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The regular producer executes a synthetic workload and decides whether to deposit a request for OCP and whether to signal ALR. OCP consumes the requested workload. ALR works and then reads the count and time of the latest external event. EES waits for that event and writes the log. The three protected objects are a request buffer, an event queue and the activation log. Their protocols determine which of the four tasks can delay another.
+
+\subsection{Purpose and perimeter}
+The assignment is to transform the example into an equivalent application in another language and compare its behaviour with the earlier FPS findings. The planned comparison uses the Ada baseline on the same host as a control. The original board study remains the external reference. The C++17 port calls the Linux POSIX interfaces to select the dispatch policy, mutex ceilings and clock. The C++ standard alone does not provide these controls.
+
+The comparison covers releases, blocking, service order and deadline outcomes. A direct timing comparison with the board would confound language, processor, clock and runtime. Running both programs on one Linux CPU controls for the processor and clock. The aim of calibration is to match the CPU demand of each loaded task so that differences in the arithmetic loops have less influence on the comparison.
+
+All four tasks share a single CPU. An external process on another CPU supplies events. No work is distributed across application cores. The study excludes EDF, the associated alternative resource protocols~\cite{carletto2017}, hardware interrupt latency and formal certification. The objective is to determine when the fixed-priority model applies to this example and where the observations depart from it.
+
+\section{Work product}
+\subsection{Scheduling model}
+\subsubsection{Response time and resource access}
+In Table~\ref{tab:tasks}, increasing relative deadline gives the priority order EES, RP, OCP, ALR. A long minimum interval therefore does not imply a low priority. EES has the least frequent requests and the shortest deadline.
+
+For independent tasks, consider a critical instant with synchronous releases of higher-priority jobs \lec{L03}{94}. Let $C_i$ be execution demand, $T_i$ the period or minimum spacing, $D_i$ the relative deadline and $B_i$ the maximum lower-priority blocking term. With no release jitter or separate overhead terms, iterate \lec{L05}{122}, \lec{L09}{185}
+\begin{equation}
+ w_i^{(k+1)}=C_i+B_i+
+ \sum_{j\in hp(i)}\left\lceil\frac{w_i^{(k)}}{T_j}\right\rceil C_j .
+ \label{eq:rta}
+\end{equation}
+Start with the task's own demand and blocking. A fixed point no greater than $D_i$ passes this test. Once an iterate exceeds $D_i$, the test cannot establish feasibility. The first such iterate need not be the final response time.
+
+A priority ceiling bounds the delay a lower-priority owner can impose under the protocol's assumptions~\cite{sha1990}. With immediate ceiling locking a task executing a protected operation runs at the resource ceiling. On one processor a medium-priority task cannot then prolong an eligible blocking section by preempting its owner. The blocking term is the longest eligible lower-priority section, including sections on resources the blocked task need not use itself.
+
+For the reference calculation the request buffer has ceiling 9 and the corrected log has ceiling 11. The extraction by OCP takes $2\,\mu$s in the model and the log read by ALR takes $1\,\mu$s. RP can be blocked by either operation and takes the maximum. EES can be blocked by the log read alone. OCP can also be delayed by that read. ALR has no lower-priority task. The resulting terms in descending priority order are $1,2,1,0\,\mu$s. These inputs belong to the board model. They are not measurements of Linux critical sections.
+
+\subsubsection{Where the independent model loses information}
+OCP cannot take a request before RP has deposited it. ALR cannot take a signal before RP has issued it. Both calls occur late in the producer job. Even if a call unblocks a task immediately, the lower-priority task must wait until RP ceases to run. Treating all three as simultaneously ready discards that precedence.
+
+The offset analysis in \lec{L16a}{327} relates a successor's earliest release to the best response of its predecessor. Variation in that response contributes release jitter. For a fixed producer demand $a$ and no other interference, the offset relative to the producer release is $a$ and the induced jitter is zero. This permits an explicit timeline. In the implementation the offset can vary, and the request timestamp precedes the end of RP by the remaining instructions of the producer. The trace records both instants.
+
+A job may also incur dispatch, activation and interrupt overhead \lec{L13}{306}. Adding a cost already recorded in $C_i$ would count it twice. The calculations below separate an independent reference recurrence, an idealized dependent schedule and a planned check using measured job costs.
+
+\subsection{Implementation}
+\subsubsection{Establishing a working baseline}
+The baseline is the Guide Extended Example linked from cell E13 of the course schedule. The original project contains a configuration file selecting Ravenscar. The original project file does not explicitly select that configuration. The revised project names it explicitly in the builder configuration. The generated Ada binder must show ceiling locking and FIFO dispatching. A successful compilation alone is insufficient evidence of either policy.
+
+The original interrupt attachment is commented out. On Linux a helper process sends \texttt{SIGUSR1} every five seconds. The Ada handler and the receiving thread in C++ record the event and set a Boolean barrier. EES consumes the pending event and writes the activation log. There is a distinction between the instant the helper sends the signal, the handler's observation and the server's first instruction. Only the latter two enter the server's start latency.
+
+Enabling the source exposes the ceiling fault. The archive declares 3 for the log, the priority of its reader. The writer has priority 11. The lower ceiling permits the read but violates the caller condition on the write. The smallest sufficient value is 11. Hu and Gobbo give 13 in their Table 2 and identify 11 as the optimum in Section 6.1. The value 13 describes their model. It is not the value shipped in the course archive.
+
+\subsubsection{Which properties the port preserves}
+A Ravenscar configuration imposes restrictions on the program at compile time and at runtime \lec{L11}{217, 224--226}. A C++ library can implement individual mechanisms and test selected violations. It cannot confer those Ada language restrictions on arbitrary C++ code. Table~\ref{tab:map} states the narrower claim tested here.
+
+\begin{table*}[t]
+\caption{Correspondence for this application. The last column identifies the observation or control used to check each property.}
+\label{tab:map}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}p{.18\textwidth}YYY@{}}
+\toprule
+Property & Ada & C++17 on Linux & Check\\
+\midrule
+Task lifetime & Four library-level tasks with indefinite loops & Four worker threads created before the first release & Compare thread names, counts and priorities in two samples.\\
+Dispatch & FIFO within priorities & Explicit \texttt{SCHED\_FIFO} and affinity on one CPU & Record policy, priority and allowed CPU for each thread.\\
+Periodic release & Absolute delay on the real-time clock & Absolute monotonic sleep & Compare each planned release with the original grid.\\
+Ceiling protocol & Protected log and request buffer & Priority-protect mutexes, scoped unlock & Reject ceiling 3, admit ceiling 11 and run a plain-mutex inversion control.\\
+Entry barrier & One waiting caller, simple guard & Guarded predicate with a single waiter & Queue a second caller while the guard is closed.\\
+Reader release & Suspension object & Mutex, condition variable and Boolean state & Check notification before and during a wait.\\
+Blocking detection & Profile restriction & Depth tracking in the diagnostic build & Attempt blocking operations inside a protected action.\\
+Storage & Fixed task and trace storage & Fixed arrays and initialized locking state & Count allocation calls during a defined observation window.\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+The development mapping translates Ada application priority $p$ to FIFO priority $p+1$. The VM snapshots show FIFO priorities 8, 6, 4 and 12 in Table~\ref{tab:tasks} order and a thread at 99. The host checks must confirm the mapping. RP adds a second to its planned release each iteration. A delay relative to completion would accumulate execution time and distort both the load and the phase of the release pattern.
+
+The request buffer has five index values. Its acceptance test limits the number of pending requests to four. A successful deposit wakes a waiting consumer and the consumer extracts requests in order. The reader and the event server use Boolean notifications instead. Two signals observed while one is already pending can therefore lead to one execution. The analyser detects ambiguous pairings and excludes them from direct timing comparisons.
+
+\subsubsection{Repairing the computational workload}
+A job count cannot establish how much work ran. In the archive, the array is cleared and the module that would populate the logarithm argument is disabled. The resulting call to $\log(0)$ can raise an exception on the first iteration. A catch-all handler can then return silently. A completion record alone cannot distinguish this path from a complete loop. The November 1 and 8 runs remain useful for checking activation and ceilings, but provide no workload benchmark.
+
+The adapted workload uses a positive argument derived from the computation. A parameter read before assignment now has input and output semantics. Three integer variables are initialized on each iteration. The accumulation no longer doubles the sum after a failed comparison against the disabled workload's reference. An observable sum and a second check value expose differences in the arithmetic. Exceptions increment an anomaly counter. These changes define the workload in this experiment. They do not reconstruct the instruction stream used on the earlier board.
+
+Both applications use optimization level 2 except for the workload, which is built at level 0. Ada checks remain enabled. Equal iteration counts serve the arithmetic test. Independently calibrated iteration counts serve the timing experiment. A computation that takes different times for the two binaries can pass the first test while requiring different loads for the second.
+
+\subsubsection{A check on the scheduling assumption}
+The first rehearsal on Debian 13 exposed an affinity problem. Despite a launch mask selecting CPU 1, the scheduler snapshot recorded Ada threads last running on both CPUs 0 and 1. In GNAT 14 the Linux tasking body sets the affinity of the environment task and can select all processors in a dispatching domain. A sample of the last CPU used by a thread cannot establish that migration was impossible.
+
+The revised launcher restricts the whole process through a Linux CPU set. It then records the allowed CPU list of every thread as well as a scheduler snapshot. The repeated run showed only CPU 1 for all seven Ada threads and all six C++ threads. A fresh build on CPU 0 confirmed the restriction there too. The extra Ada runtime thread is not an extra application task. The launcher assigns the signal source to the other CPU.
+
+\subsection{Experimental protocol}
+\label{sec:design}
+This section specifies the planned host experiments. Section~\ref{sec:vm} and the appendix report the VM checks. No VM timing enters the performance comparison.
+\subsubsection{Common conditions and measurement boundaries}
+\begin{table*}[t]
+\caption{What each experiment holds fixed and what would change the interpretation.}
+\label{tab:design}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}p{.115\textwidth}YYY@{}}
+\toprule
+Test & Controlled change & Observation & Interpretation limit\\
+\midrule
+E1, behaviour & Change only the log ceiling, or replace a priority-protect mutex in an isolated control. & EES completions, task survival and medium-priority progress during a critical section. & A passing finite trace cannot establish all profile restrictions.\\
+E2, nominal & Compare implementations at each release rule, twice per combination. & Per-task counts, response, start latency, CPU demand and missed deadlines. & A slower wake-up and a longer computation can produce the same response.\\
+E3, mechanisms & Hold caller priority and operation fixed across two implementations. & Lateness, non-blocking wait, transfer, clock gaps, ceiling action and probe cost. & A half round trip includes multiple operations. A clock gap has no unique attribution.\\
+E4, load & Vary a common scale within one input family. Compare both rules at shared T15 points. & First expired deadline, parent release, actual demand and completion sequence. & T3, T6 and T15 have different task proportions. They are separate load families.\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+The two binaries will run separately on the same CPU and kernel. The session record must identify the processor, kernel configuration, frequency policy, real-time throttling, operating system, compilers and runtimes. A periodic wake-up test will establish a latency baseline. Kernel selection alone does not bound interference.
+
+Each application establishes a common start 100\,ms after its epoch. RP's first planned release is that start. For job $k$, let $r_k$, $s_k$ and $f_k$ denote the release, first instrumented instruction and completion. A job misses its deadline exactly when
+\[
+ R_k=f_k-r_k>D_i,\qquad L_k=s_k-r_k .
+\]
+Here $L_k$ is start latency. For RP, $r_k$ is the planned instant even when dispatch is late. For OCP it is the time just before an accepted deposit, for ALR the time before setting its flag and for EES the time inside the event handler. Consequently the release call can contribute to $L_k$. This definition matters when comparing with the predecessors, whose Section 7.3 names custom instrumentation without specifying equivalent probe locations.
+
+Each worker writes into preallocated storage. The program dumps the records after the observation window. Thread CPU time is read through Ada execution-time clocks and the corresponding POSIX thread clock. It excludes time spent descheduled. It also excludes the part of dispatch before the first probe. An empty instrumented job estimates the time taken by the probes. It will be reported separately because subtracting one median from every response would ignore variation in probe costs.
+
+The analyser counts higher-priority job starts strictly between a job's start and completion. This is a proxy for preemption. It misses interrupt activity outside instrumented jobs and can count a start while the lower-priority job is suspended. Deadline checks occur offline. They describe the recorded run and cannot trigger corrective action in it.
+
+\subsubsection{E1. Behavioural checks}
+The first experiment will compare the task set with Table~\ref{tab:map}. A negative control restores the original ceiling in a separate Ada build and selects the corresponding ceiling in C++. The expected outcome is a failed EES write while RP continues. A second control replaces priority protection with an ordinary mutex in a scheduling test. A medium-priority thread should then preempt a lower-priority owner. These controls distinguish protection from an accidental absence of contention.
+
+The allocation check counts calls during a steady-state window and exercises a start-up control in Ada. The diagnostic build additionally attempts blocking operations while holding a protected object. Its extra checks are excluded from the time comparison.
+
+\subsubsection{Calibration and nominal load (E2)}
+The workload targets in Table~\ref{tab:loads} come from the execution times of Hu and Gobbo. For each implementation, a straight line will be fitted to median elapsed times at 100, 1\,000, 3\,000, 10\,000 and 30\,000 kilo-whets, with 500 repetitions per point. The intercept accounts for fixed costs. The largest relative residual must be at most 3\,\%. A fit near the origin gives little assurance at a much larger load, so a separate check is needed inside the application.
+
+\begin{table}[ht]
+\caption{Reference inputs in ms and total utilization reported by MAST. The input labels refer to the tables in Hu and Gobbo. The offset total is from their Table 10.}
+\label{tab:loads}
+\centering\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Input & RP & OCP & ALR & MAST\\
+\midrule
+T3 &19.333&7.126&3.582&2.68\%\\
+T6 &482.597&312.341&198.645&65.68\%\\
+T15 &496.961&497.936&497.844&83.28\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The nominal check will run each implementation for 60\,s. After discarding one warm-up job per task, at least three observations must remain. The median CPU demand must agree to within 3\,\% both with the target and with the stand-alone median at the selected input. EES performs no synthetic workload and is excluded from that fit. The same binary and host session must be retained for the experiments.
+
+E2 will test each combination of implementation and release rule twice, reversing the language order on the second pass. The scored interval contains 150 RP releases. One extra second allows late work from the last producer to finish under continuing interference. The guard releases are excluded from the counts. Unfinished requests invalidate a complete-window comparison. At the nominal load the expected counts are 150 RP, 50 ALR, 30 EES and either 30 or 50 OCP jobs. The counts constrain the interpretation of the timing data.
+
+\subsubsection{E3. Costs underneath the application}
+E3 will test individual mechanisms outside the workload loop. Each binary will run each test twice. The output will include sample count, minimum, median, 99th and 99.9th percentiles and maximum. The extreme quantiles are descriptive, especially in the shorter samples.
+\begin{itemize}
+\item \emph{Activation.} A thread wakes at 10\,ms absolute intervals for 10\,000 releases. Lateness is measured relative to the intended grid.
+\item \emph{Suspension.} In 100\,000 trials a previously set object is consumed without blocking. The median cost of a pair of clock reads is removed with a lower limit of zero.
+\item \emph{Hand-off.} Two threads at the producer and server priorities exchange signals. After 200 discarded exchanges, 20\,000 half round trips give a combined synchronization and dispatch cost. A single number cannot identify separate context-switch terms.
+\item \emph{Protected action and probes.} A producer-priority thread increments a protected counter with Ada ceiling 9. A separate mode measures an empty instrumented job. Each retains 3\,000 samples after 100 warm-ups and includes the outer timing reads.
+\item \emph{Interference.} At server priority, a loop records clock gaps above $1\,\mu$s for 10\,s. A gap may include the cost of the loop, a kernel interruption or other work. Its cause cannot be attributed to the system tick from duration alone.
+\end{itemize}
+
+\subsubsection{E4. A controlled change of release rule}
+The archive releases OCP every fifth RP job, starting at job 2. The alternative starts at the same job but repeats every third job. ALR's rule, the per-job workload settings, ceilings and priorities stay fixed within each implementation. Over 150 producer slots this changes the OCP count from 30 to 50 as well as removing the ten shared releases. A difference between rules alone cannot isolate the effect of coincidence.
+
+Within each fifth-job run, compare the ten ALR jobs released alongside OCP with the other forty. For each late reader, inspect the producer, OCP execution, the next RP release and any EES activity. Compare the same parent indices under the third-job rule at shared scales. This check can distinguish a delay consistent with the predicted sequence from a general increase in response times. It cannot hold every source of interference fixed.
+
+\begin{table}[ht]
+\caption{Preselected scale factors applied to all three job times in a row of Table~\ref{tab:loads}. A star denotes a repeated point.}
+\label{tab:ramp}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}llY@{}}
+\toprule
+Input & OCP rule & Factors\\
+\midrule
+T6 & fifth & 0.90, 0.95, 1.00*, 1.01*, 1.03*, 1.06\\
+T15 & fifth & 0.60, 0.65*, 0.67*, 0.70, 0.80, 1.00\\
+T15 & third & 0.80, 1.00*\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+At each point the trace will supply median task demands. Full-scale T6 and T15 runs must also match the individual targets within 3\,\%. Other points outside tolerance are flagged and cannot support an equal-load comparison. A miss at an accepted point is an outcome of the experiment. A missing trace, incorrect priority or dropped record invalidates the run.
+
+For each pattern and input family the highest tested matched load without a miss and the lowest tested matched load with a miss delimit the observed transition when outcomes are monotone. If repeats disagree, both outcomes remain visible. If no miss occurs the experiment gives only a tested limit. The sweep cannot establish an exact universal maximum.
+
+\subsection{Analytical predictions and development evidence}
+\subsubsection{Reproducing the independent calculation}
+For the nominal ALR job, its demand and blocking sum to 3.582\,ms. The first interference calculation adds 0.010\,ms for EES, 19.333\,ms for RP and 7.126\,ms for OCP, giving 30.051\,ms. This is shorter than every higher-priority interval. The next iteration therefore has the same value. At T6 the analogous sum is 993.593\,ms, leaving only 6.407\,ms before the deadline.
+
+
+\begin{table}[ht]
+\caption{Response times (ms): independent analysis without overheads, MAST of~\cite{hugobbo2020} (nominal: Table~3; raised: Table~6), their difference and its reconstruction using the published MAST intervals.}
+\label{tab:reconcile}
+\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Load & Task & Eq. 1 & MAST & Gap & Model\\
+\midrule
+nominal & RP  & 19.345 & 20.434 & 1.089 & 1.093\\
+nominal & OCP & 26.470 & 26.592 & 0.122 & 0.122\\
+nominal & ALR & 30.051 & 30.195 & 0.144 & 0.144\\
+raised & RP  & 482.609 & 485.492 & 2.883 & 2.881\\
+raised & OCP & 794.949 & 798.039 & 3.090 & 3.090\\
+raised & ALR & 993.593 & 997.454 & 3.861 & 3.861\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:reconcile} compares the recurrence with the published maximum response times. A useful check is to reconstruct the gap using the board model's tick and switch costs. Expressing all quantities in ms, with $N_i$ jobs in the busy interval and $R_M$ the published response,
+\[
+ \Delta_i=J_i+\lceil R_M/1\,\mathrm{ms}\rceil\,0.003844
+                       +2N_i\,0.003090 .
+\]
+The model assumes that periodic jitter is 1\,ms for RP and zero for the other two rows. The job counts are two, three and four for RP, OCP and ALR respectively. These terms correspond to context switches and tick interference \lec{L13}{280, 295, 297}. For T6 ALR the expression gives $998(0.003844)+8(0.003090)=3.861\,\mathrm{ms}$ to three decimals. The six residuals are within $4.2\,\mu$s. This is a consistency check using the published interval to count ticks, not an independent MAST run or proof that those are the only costs.
+
+\subsubsection{Why job 12 matters}
+In the Guide listing and the distributed source the OCP counter starts at zero, increments modulo five and is compared with two. The ALR counter is tested for divisibility by three. Number RP jobs from one. Inside the experiment window the simultaneous requests satisfy
+\[
+ k\equiv 2\pmod{5},\quad k\equiv 0\pmod{3}
+ \quad\Longrightarrow\quad k=12+15n .
+\]
+This statement is limited to the range before the ALR counter wraps at 1\,000. Under the alternative rule, $k\equiv2\pmod{3}$ for OCP, which cannot coincide with the ALR condition. The first 15 jobs make the difference visible in Figure~\ref{fig:phase}.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=.345cm,y=.49cm,font=\scriptsize]
+\fill[orange!17] (11.52,-.43) rectangle (12.48,2.44);
+\foreach \x in {1,...,15} {
+ \node[above] at (\x,2.43){\x};
+ \draw[black!14] (\x,-.35)--(\x,2.35);
+}
+\foreach \y/\name in {2/OCP (5),1/OCP (3),0/ALR}{
+ \node[anchor=east] at (.48,\y){\name};
+ \draw[black!22] (.65,\y)--(15.35,\y);
+}
+\foreach \x in {2,7,12}{\fill[blue!65!black] (\x,2) circle (2pt);}
+\foreach \x in {2,5,8,11,14}{\draw[blue!65!black,thick] (\x,1) circle (2pt);}
+\foreach \x in {3,6,9,12,15}{\fill[orange!80!black] (\x-.2,-.14) rectangle (\x+.2,.14);}
+\end{tikzpicture}
+\caption{Requests by RP job number. The two OCP rows are alternative experiments. ALR is common to both. The shaded column identifies the first shared release in the archive.}
+\label{fig:phase}
+\Description{Across producer jobs 1 to 15, the original rule requests OCP at 2, 7 and 12. The alternative requests it at 2, 5, 8, 11 and 14. ALR is requested at 3, 6, 9, 12 and 15. Only job 12 under the original rule requests both tasks.}
+\end{figure}
+
+Let $a,b,c$ be constant RP, OCP and ALR execution times in seconds. Consider one processor with no blocking, interrupts, jitter or instrumentation costs. Assume the preceding jobs have finished. In the three-job pattern, OCP and ALR each follow their own producer. They complete before the next RP release if $a+b\leq1$ and $a+c\leq1$, respectively. At T6 the completion instants in a three-second transaction are $1+a$, $1+a+b$, $2+a$ and $2+a+c$. Rounded to milliseconds these are 1.483, 1.795, 2.483 and 2.681\,s, matching the corresponding minimum times of Table 7 in Hu and Gobbo.
+
+At T15 the two sums are 0.994897 and 0.994805\,s. Each successor has about 5\,ms of margin before the next producer. Under the archive rule RP job 12 instead releases both. OCP runs first. If $a+b+c\leq1$ the reader completes before RP job 13. Otherwise the next producer can preempt it. With one such preemption the reader's response from its own release is $b+a+c$.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[x=6.9cm,y=.61cm,font=\small]
+\definecolor{rp}{RGB}{30,74,108}
+\definecolor{ocp}{RGB}{0,115,108}
+\definecolor{alr}{RGB}{151,73,30}
+\foreach \x/\lab in {0/0,0.5/0.5,1/1.0,1.5/1.5,2/2.0}{
+ \draw[black!18] (\x,-.05)--(\x,3.8);
+ \node[below] at (\x,0){\lab};
+}
+\node[anchor=east] at (-.02,3){Fifth};
+\node[anchor=east] at (-.02,1){Third};
+\foreach \y in {1,3}{
+ \fill[rp] (0,\y-.4) rectangle (.496961,\y+.4);
+ \node[white] at (.248,\y){RP 12};
+ \fill[rp] (1,\y-.4) rectangle (1.496961,\y+.4);
+ \node[white] at (1.248,\y){RP 13};
+}
+\fill[ocp] (.496961,2.6) rectangle (.994897,3.4);
+\node[white] at (.746,3){OCP};
+\fill[alr] (.994897,2.6) rectangle (1,3.4);
+\fill[alr] (1.496961,2.6) rectangle (1.989702,3.4);
+\node[white] at (1.74,3){ALR resumes};
+\fill[alr] (.496961,.6) rectangle (.994805,1.4);
+\node[white] at (.746,1){ALR};
+\draw[dashed,thick] (1.496961,.36)--(1.496961,3.83) node[above]{ALR deadline};
+\node[below] at (1,-.54){Seconds from the release of RP job 12};
+\end{tikzpicture}
+\caption{Predicted schedule at T15, omitting overheads and EES. In the upper row the reader receives only 5.103\,ms before RP job 13 preempts it. In the lower row OCP was released by job 11 and has already finished.}
+\label{fig:schedule}
+\Description{Two timelines start at the release of RP job 12. With the five-job rule, OCP runs before the reader. RP job 13 interrupts the reader, which finishes at 1.990 seconds, after its deadline of 1.497 seconds. With the three-job rule the reader finishes at 0.995 seconds, before RP job 13 starts.}
+\end{figure*}
+
+At T15, $a+b+c=1.492741$\,s. Figure~\ref{fig:schedule} shows that the reader finishes 1.989702\,s after RP job 12 was released. Its own deadline expires at 1.496961\,s. The predicted miss is 492.741\,ms. An event-driven simulation over 30 producer jobs gives two reader misses, at the collisions originating in jobs 12 and 27. The alternative model gives none. A larger average load can therefore coexist with fewer misses.
+
+With a common scale $s$, the three demands first fill one producer period at $s=1/(a+b+c)$ for times in seconds. In the ideal schedule just above this point, RP preempts the reader and the reader misses its deadline. The thresholds are 1.0065 at T6 and 0.6699 at T15. At T15 scaled by 0.67, the sum is only $0.67(1.492741)=1.00013647$\,s. The excess of $136.47\,\mu$s is far smaller than the variation permitted by the 3\,\% calibration tolerance. The scale label alone therefore cannot predict an individual miss. The decisive comparison will use the request and completion stamps and any intervening higher-priority starts.
+
+\subsubsection{Interpreting utilization}
+For the three reference demands $a,b,c$ in seconds and a producer period of one second, the model gives
+\[
+ U_m=\frac{a+b/m+c/3}{1\,\mathrm{s}},\qquad m\in\{3,5\}.
+\]
+This expression excludes EES and runtime overhead. At T6 it gives 65.29\,\% for $m=3$ and 61.13\,\% for $m=5$. At T15 the corresponding values are 82.89\,\% and 76.25\,\%. The board model charges approximately 0.384 percentage points for its periodic tick alone. Comparing $U_m$ directly with the MAST totals would mix different accounting conventions. In particular Table 10 of Hu and Gobbo reports minimum response times at 83.28\,\%. That column alone does not establish a worst-case guarantee.
+
+\subsubsection{Functional checks in the Linux VM}
+\label{sec:vm}
+The Debian 13 VM used two virtual CPUs, GNAT 14 and a real-time Linux kernel. The development suite allowed 30\,ms in its timing checks. The host protocol requires 2\,ms. In the corrected 21\,s check each implementation recorded 21 RP, four OCP, seven ALR and five EES jobs. At the original ceiling, two interrupt requests in the Ada control led to no completed EES job. The runtime raised \texttt{Program\_Error} and RP continued. In the C++ control the server reported an error, completed no jobs and RP continued. With ceiling 11 both served events.
+
+The C++ conformance log records ten passing checks and one inapplicable item. A release instant captured inside an entry is not used by either application. The ordinary mutex control allowed the medium-priority task to run inside the lower-priority task's interval. The priority-protect case prevented it. No heap allocations were counted in the sampled steady-state windows. These observations apply to the exercised paths.
+
+A separate audit found that the original arithmetic comparison could iterate over an empty intersection of load sets. The replacement requires both sets to contain exactly the five calibration inputs and rejects nonfinite results. The sum and check value agreed at all five inputs within the relative tolerance of $10^{-5}$. Both linear fits and both in-application calibration checks failed the 3\,\% criterion. Arithmetic agreement gives no assurance of time agreement. The rehearsal is excluded from the timing results.
+
+\subsubsection{Dedicated-host measurements}
+% After host acceptance, record host identity, scheduler checks, E1 controls,
+% cyclictest and calibration residuals. Import only the validated session.
+\IfFileExists{results.tex}{\input{results.tex}}{\pending{No dedicated host has been tested. The strict E1 controls, calibration, nominal responses, runtime costs and load sweep remain outstanding.}}
+
+\subsection{Discussion}
+\subsubsection{A comparison with the earlier board study}
+Table 16 of Hu and Gobbo reports 19, 6, 6 and 4 executions of RP, OCP, ALR and EES respectively, with no deadline misses or preemptions. In 19 producer slots the archived rule gives four OCP requests. The alternative gives six. This supports investigating a three-job pattern. Counts alone cannot identify the original source or determine every phase. The comparison therefore retains the archived rule as the baseline and reports the alternative separately.
+
+The planned comparison with Table 16 will use the first 19 producer slots at T15 with the alternative rule and unit scale. Start latency and the published release jitter can be compared only qualitatively. A Linux signal, an Ada handler and a physical board interrupt have different paths to the server. Furthermore, the response from a successor's own release and the completion time relative to the beginning of a transaction answer different questions. Both origins appear in the collision calculation to make this difference explicit.
+
+\subsubsection{Which effects can be attributed to the runtime?}
+The following hypotheses precede the dedicated-host campaign. The Linux mechanisms were checked in the Debian GNAT 14 tasking sources and the upstream glibc 2.41 implementation. The final environment must be checked against those versions. A mechanism inferred from source can explain a measurement only if the corresponding path actually runs.
+
+\paragraph{Protected actions.}
+The mutex protocol in C++ is \texttt{PTHREAD\_\allowbreak PRIO\_\allowbreak PROTECT}. The GNAT Linux implementation of \texttt{Init\_Mutex} can select the same protocol when ceiling support is available. Raising and restoring active priority may therefore contribute to both costs. The matched counter increment tests the whole protected action, including wrappers. A difference in this test would motivate examining the wrappers and lock paths before attributing it to a language.
+
+\paragraph{Activation.}
+GNAT's timed delay takes the task lock and can wait on a timed condition variable. In glibc the wait reacquires the mutex. For a priority-protect mutex that path can update the thread's effective priority. The C++ periodic task uses an absolute clock sleep. If the task lock path dominates, Ada may show higher median lateness. A comparable or reversed difference would weaken that explanation. Kernel wake-up delays are another source of variability.
+
+\paragraph{Suspension and transfer.}
+The suspension objects use a Boolean, a mutex and a condition variable in both implementations. Similar non-blocking costs would be consistent with that shared design. A transfer between threads also involves dispatch and wake-up. Equal half round trips could conceal opposite differences in the two directions. The measure cannot separately identify the costs of saving and restoring a context.
+
+\paragraph{Interference and the first miss.}
+Both busy loops run at the same priority. If the gaps differ substantially, the first checks are scheduling, sampling costs and other runnable threads. The sweep will test for misses at the scales common to both rules. The two alternative T15 points cannot locate a transition if both pass. A first miss away from a collision, or a miss under the alternative rule at 80\,\% of T15, would challenge the simplified timeline.
+
+For a repeated metric, compare the difference of the two language averages of the run medians with the larger within-language difference between medians. A difference no larger than that spread is unresolved. A larger difference is descriptive evidence to investigate, with no claim of statistical significance from two runs.
+\pending{The runtime explanations above are hypotheses until compared with the measured schedules.}
+
+\section{Self-assessment}
+\subsection{Achievements and limitations}
+Enabling an unused event path exposed a resource error. Reviewing the workload exposed a silent exception path. Checking the actual affinity masks uncovered a violation of the single-processor assumption that a launch command alone concealed. Each fault allowed a superficially successful run. The negative controls and rejection criteria address those specific failures.
+
+The investigation is limited to one application and a finite set of loads. A sample maximum is a high-water mark \lec{L16b}{330--331}. No experiment here establishes a worst-case execution-time bound. The planned sensitivity check will use observed CPU maxima with zero blocking and dispatch costs. It retains the paper's three-second OCP interval for both rules, so it tests the same independent model against both traces. An observed overrun of that estimate is a reason to inspect missing terms and phasing. It does not refute the fixed-priority recurrence.
+
+\subsection{Learning outcome}
+The learning objective is to derive a timing prediction from the actual task releases and explain which implementation conditions are necessary for it to apply.
+\pending{Personal reflection on the derivation, the experiments and the assumptions that changed.}
+
+\subsection{Conclusion}
+The analytical example gives a specific prediction for the port. Releasing OCP less frequently reduces average demand yet can introduce an ALR deadline miss by aligning two releases. The corrected ceiling and the observed activation sequences establish the functional basis for testing that prediction.
+\pending{The transition and its explanation await calibrated measurements.}
+
+\begin{acks}
+Professor Tullio Vardanega identified the canonical source distribution. Claude Code and OpenAI Codex assisted with implementation, test design, trace analysis, the analytical models, source review and drafting. Claude also assisted with the study material. Codex ran development checks, including the review of CPU affinity and workload equivalence.
+\pending{Author verification of the sources, calculations and division of work.}
+\end{acks}
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\appendix
+\section{Reproducibility}
+The source package separates the original application changes, C++ implementation, measurement scripts and offline analysis. A comparison against the archived ZIP identifies changes to the project configuration and 16 original source units. Added units provide workload selection, clocks, trace storage, calibration and overhead tests. The code package includes file checksums and a change inventory.
+
+The host preparation step records the compiler and kernel, rebuilds both programs, verifies the controls and selects loads. The experiment step checks the boot identity and executable hashes. The analysis reads the raw job records and recomputes task statistics, release collisions, the first expired deadline and utilization. The CSV output is designed to retain each run, including repeats where scheduled. The host tables will be generated after validation. The instructions accompanying the source specify the commands and rejection criteria.
+
+\subsection{Source and experiment audit}
+The distribution is \nolinkurl{GEE.zip} from the University of Padova course schedule. The configuration change in \nolinkurl{gee.gpr} includes the global configuration pragmas, selects the CPU clock and makes the optimization choices explicit. The original \nolinkurl{gnat.adc} is unchanged. The source comparison groups the other changes by what they affect.
+\begin{itemize}
+\item \emph{Dispatch and releases.} The handler is attached to the external signal and the activation log ceiling is raised. The auxiliary release function accepts the second pattern, keeping the original as its default.
+\item \emph{Observation.} Job boundaries are recorded in the four task bodies. The producer and event path record the release requests. Normal terminal output is suppressed during measurement. The main program ends observation at a configured horizon.
+\item \emph{Computation.} The workload records an observable result and counts anomalies. The parameter units select workloads at startup. The calibration tool uses the same procedure as the running application.
+\end{itemize}
+
+To reproduce an observation, first locate its run by language, divisor, input family, scale and repetition. Each trace records the load and release rule in its header. The accompanying metadata identify the binary and the CPU masks. The records for a task give the job sequence, release, start, completion and thread CPU time in nanoseconds. The release field for a sporadic job is reconstructed from the separate request stream. A summary per task records dropped events. Pairing the records by line position across tasks would be incorrect because the dump is grouped by task.
+
+\subsection{A worked trace check}
+In the shortened functional run, the default pattern produced sixteen RP completions. OCP was requested by jobs 2, 7 and 12 and ALR by jobs 3, 6, 9, 12 and 15. To identify a collision, locate an accepted OCP request and an ALR signal between the start and end of the same RP execution. The only such interval was job 12, for both binaries. Switching to the alternative gave OCP requests at 2, 5, 8, 11 and 14. None of those five intervals contained an ALR request.
+
+This check uses the timestamps at the two calls. Testing for equal timestamps would miss the collision because the calls execute sequentially. Grouping by an arbitrary one-second bucket would also be unsafe if a producer finished late. The parent job supplies the relevant interval. Table~\ref{tab:counts} gives the independent count check for the release stream, before considering the responses.
+
+\begin{table}[ht]
+\caption{Expected requests per experiment window. The interrupt count assumes the first request near 100\,ms. Separate VM checks on an earlier build covered the 150-slot rows for Ada (5) and C++ (3) only.}
+\label{tab:counts}
+\centering\footnotesize
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+RP slots & Rule & OCP & ALR & EES & Collisions\\
+\midrule
+16&5&3&5&4&1\\
+16&3&5&5&4&0\\
+150&5&30&50&30&10\\
+150&3&50&50&30&0\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{End of the observation window}
+At the alternative T15 point the last scored RP job has a planned release at 149.1\,s, including the initial activation offset. Its reader is predicted to finish at $149.1+0.496961+0.497844=150.094805$\,s. A dump at 150\,s would omit that completion. The additional slot retains the next producer's interference if the reader runs late. Neither rule releases a successor at job 151. After excluding the extra producer and interrupt jobs, all scored requests must be accounted for. A missing completion cannot be interpreted as a met deadline.
+
+\end{document}

@@ -1,0 +1,25 @@
+name: Build and check
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the source manifest
+        run: sha256sum -c SHA256SUMS
+      - name: Check the scheduling models and trace analysis
+        run: make check
+      - name: Install Ada tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnat gprbuild
+      - name: Compile Ada and C++
+        run: make build

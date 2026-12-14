@@ -1,0 +1,48 @@
+project Gee is
+
+   for Main use ("gee.adb", "calibrate.adb", "e3.adb");
+   --  CPU time of a task: Ada.Execution_Time exists on Linux, not on
+   --  macOS. "none" is for functional tests of the pipeline only.
+   type CPU_Clock_Kind is ("execution_time", "none");
+   CPU_Clock : CPU_Clock_Kind := external ("CPU_CLOCK", "execution_time");
+
+   for Source_Dirs use ("src", "src-cpu/" & CPU_Clock);
+   for Object_Dir use "obj";
+
+   package Compiler is
+      for Default_Switches ("Ada") 
+      use ("-O2", "-gnatwa", "-gnatyabcdefhiIklnprsSuxt", "-gnat12");
+      --  The Whetstone workload is built at -O0 on purpose (2026-11-22):
+      --  at -O2 GNAT deletes the whole computation (nothing observes its
+      --  result), Small_Whetstone then takes 3.5 us whatever Kilo_Whets is
+      --  (measured with tools/calibrate), and utilisation is meaningless.
+      --  The workload is only a calibrated CPU burner: its internals do not
+      --  matter as long as its CPU time is calibrated (calibrate_fit.py).
+      for Switches ("production_workload.adb")
+        use ("-O0", "-gnatwa", "-gnat12");
+      --  -O2 (2026-11-22): the canonical project file had no -O switch,
+      --  i.e. -O0. Ada and C++ must be compared at the same optimisation
+      --  level (C++ port: -O2). Runtime checks stay ON (default); a run
+      --  with -gnatp separates their cost.
+   end Compiler;
+   
+   package Builder is
+      for Default_Switches ("Ada") use ("-g");
+      --  2026-11-01 (M. Jafarov): gprbuild compiles from inside obj/, so
+      --  gnat.adc (pragma Profile (Ravenscar)) was never applied; without
+      --  this line the binder records no locking or dispatching policy.
+      for Global_Configuration_Pragmas use "gnat.adc";
+   end Builder;   
+
+--   package Ide is
+--      for Compiler_Command ("Ada") use "sparc-elf-gnatmake";
+--      for Gnatlist use "sparc-elf-gnatls";
+--      for Gnat use "sparc-elf-gnat";
+--      for Debugger_Command use "sparc-elf-gdb";
+--   end Ide;
+   
+--   for Runtime ("Ada") use "ravenscar-full-tms570";
+--   for Target use "arm-eabi";
+
+end Gee;
+
